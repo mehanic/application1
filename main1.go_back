@@ -1,0 +1,158 @@
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	clients   = make(map[net.Conn]string) // все подключённые клиенты
+	broadcast = make(chan string)         // канал для рассылки сообщений
+	mu        sync.Mutex                  // защита карты клиентов
+	logger    *log.Logger                 // для логирования в файл
+)
+
+func main1() {
+	// Открываем лог-файл
+	logFile, err := os.OpenFile("chat.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		log.Fatalln("Ошибка открытия лог-файла:", err)
+	}
+	defer logFile.Close()
+	logger = log.New(logFile, "", log.LstdFlags)
+
+	li, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		log.Fatalln(err)
+	}
+	defer li.Close()
+
+	// Горутина для рассылки сообщений всем клиентам
+	go func() {
+		for msg := range broadcast {
+			mu.Lock()
+			for conn := range clients {
+				fmt.Fprintln(conn, msg)
+			}
+			mu.Unlock()
+		}
+	}()
+
+	log.Println("Сервер запущен на :8080")
+
+	for {
+		conn, err := li.Accept()
+		if err != nil {
+			log.Println(err)
+			continue
+		}
+		go handle(conn)
+	}
+}
+
+func handle(conn net.Conn) {
+	defer conn.Close()
+
+	mu.Lock()
+	clients[conn] = conn.RemoteAddr().String()
+	mu.Unlock()
+
+	fmt.Fprintf(conn, "Добро пожаловать! Ваш ник: %s\n", clients[conn])
+	broadcast <- fmt.Sprintf("%s подключился", clients[conn])
+	logger.Println(clients[conn], "подключился")
+
+	scanner := bufio.NewScanner(conn)
+	for scanner.Scan() {
+		ln := scanner.Text()
+
+		// Команда смены ника
+		if strings.HasPrefix(ln, "/nick ") {
+			newNick := strings.TrimSpace(strings.TrimPrefix(ln, "/nick "))
+			mu.Lock()
+			clients[conn] = newNick
+			mu.Unlock()
+			broadcast <- fmt.Sprintf("Пользователь сменил ник на %s", newNick)
+			logger.Println("Смена ника:", newNick)
+			continue
+		}
+
+		// --- Приватные сообщения ---
+		if strings.HasPrefix(ln, "/msg ") {
+			parts := strings.SplitN(strings.TrimPrefix(ln, "/msg "), " ", 2)
+			if len(parts) < 2 {
+				fmt.Fprintln(conn, "Использование: /msg <ник> <сообщение>")
+				continue
+			}
+			targetNick := parts[0]
+			message := parts[1]
+			sendPrivate(conn, targetNick, message) // вызов отдельной функции
+			continue
+		}
+
+		// Опционально: ROT13 кодирование сообщения
+		lnLower := strings.ToLower(ln)
+		encoded := string(rot13([]byte(lnLower)))
+
+		// Сообщение с меткой времени
+		msg := fmt.Sprintf("[%s] %s: %s", time.Now().Format("15:04:05"), clients[conn], encoded)
+
+		// Логируем сообщение в файл
+		logger.Println(msg)
+
+		// Отправляем всем клиентам
+		broadcast <- msg
+	}
+
+	// Клиент отключился
+	mu.Lock()
+	name := clients[conn]
+	delete(clients, conn)
+	mu.Unlock()
+	broadcast <- fmt.Sprintf("%s отключился", name)
+	logger.Println(name, "отключился")
+}
+
+// ROT13 функция
+func rot131(bs []byte) []byte {
+	r13 := make([]byte, len(bs))
+	for i, v := range bs {
+		switch {
+		case v >= 'a' && v <= 'z':
+			r13[i] = 'a' + (v-'a'+13)%26
+		case v >= 'A' && v <= 'Z':
+			r13[i] = 'A' + (v-'A'+13)%26
+		default:
+			r13[i] = v
+		}
+	}
+	return r13
+}
+
+func sendPrivate(sender net.Conn, targetNick, message string) {
+	mu.Lock()
+	defer mu.Unlock()
+
+	var targetConn net.Conn
+	for conn, nick := range clients {
+		if nick == targetNick {
+			targetConn = conn
+			break
+		}
+	}
+
+	if targetConn != nil {
+		fromNick := clients[sender]
+		privateMsg := fmt.Sprintf("[ЛС от %s] %s", fromNick, message)
+		fmt.Fprintln(targetConn, privateMsg)
+		fmt.Fprintln(sender, "[ЛС для "+targetNick+"] "+message)
+		logger.Printf("ЛС: %s -> %s: %s\n", fromNick, targetNick, message)
+	} else {
+		fmt.Fprintln(sender, "Пользователь не найден:", targetNick)
+	}
+}
